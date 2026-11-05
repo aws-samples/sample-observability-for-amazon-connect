@@ -1,0 +1,365 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Amazon Connect observability monitoring. Attaches a tiered CloudWatch alarm set,
+  a composite "contact center under stress" alarm, a KMS-encrypted SNS notification
+  topic, and an operations dashboard to an EXISTING Amazon Connect instance. Creates no Connect
+  instance and no sample data. Companion to the "Observability best practices for
+  Amazon Connect" blog post.
+
+Parameters:
+  InstanceId:
+    Type: String
+    Description: Your existing Amazon Connect instance ID (the GUID after "instance/" in the instance ARN).
+    AllowedPattern: '^[0-9a-fA-F-]{36}$'
+    ConstraintDescription: Must be a 36-character Amazon Connect instance ID (GUID).
+  NotificationEmail:
+    Type: String
+    Description: Email address to subscribe to the alarm notification topic. You will receive a confirmation email.
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: Must be a valid email address.
+  HighConcurrencyThreshold:
+    Type: Number
+    Default: 0.9
+    MinValue: 0.01
+    MaxValue: 1
+    Description: >-
+      ConcurrentCallsPercentage threshold for the Tier 1 high-concurrency alarm, as a
+      decimal (0.9 = 90 percent). Amazon Connect publishes the voice metric as a decimal
+      between 0 and 1. The chat, task, and email percentage metrics use 0-100 instead.
+  ContactFlowErrorsThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    Description: >-
+      Number of flow error-branch executions across all flows in 5 minutes that triggers
+      the Tier 1 flow-errors alarm.
+
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # Notification topic, encrypted with a customer managed KMS key.
+  # CloudWatch alarms cannot publish to a topic encrypted with the AWS managed
+  # alias/aws/sns key, so this key's policy grants CloudWatch the permissions
+  # it needs to publish, scoped to this account.
+  # ---------------------------------------------------------------------------
+  ConnectAlertsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Encrypts the Amazon Connect observability alarm notification topic.
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchAlarmsToPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+
+  ConnectAlertsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/connect-observability-${AWS::StackName}'
+      TargetKeyId: !Ref ConnectAlertsKey
+
+  ConnectAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'connect-observability-alerts-${AWS::StackName}'
+      DisplayName: Amazon Connect Observability Alerts
+      KmsMasterKeyId: !Ref ConnectAlertsKey
+
+  ConnectAlertsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ConnectAlertsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ---------------------------------------------------------------------------
+  # Tier 1 - Critical (page immediately)
+  # ---------------------------------------------------------------------------
+
+  # Flow metrics are published per flow (InstanceId + MetricGroup + ContactFlowName).
+  # A CloudWatch Metrics Insights query sums them across every flow in the instance,
+  # so new flows are covered without editing the alarm.
+  ContactFlowFatalErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'Connect-ContactFlowFatalErrors-${AWS::StackName}'
+      AlarmDescription: >-
+        Tier 1. A flow failed to run because of a system error, in any flow on the instance.
+      Metrics:
+        - Id: fatalErrors
+          Expression: !Sub 'SELECT SUM(ContactFlowFatalErrors) FROM SCHEMA("AWS/Connect", ContactFlowName, InstanceId, MetricGroup) WHERE InstanceId = ''${InstanceId}'''
+          Period: 60
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ConnectAlertsTopic
+      OKActions:
+        - !Ref ConnectAlertsTopic
+
+  ContactFlowErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'Connect-ContactFlowErrors-${AWS::StackName}'
+      AlarmDescription: >-
+        Tier 1. Contacts are taking flow error branches, for example after a bad flow publish.
+      Metrics:
+        - Id: flowErrors
+          Expression: !Sub 'SELECT SUM(ContactFlowErrors) FROM SCHEMA("AWS/Connect", ContactFlowName, InstanceId, MetricGroup) WHERE InstanceId = ''${InstanceId}'''
+          Period: 300
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref ContactFlowErrorsThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ConnectAlertsTopic
+      OKActions:
+        - !Ref ConnectAlertsTopic
+
+  ThrottledCallsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'Connect-ThrottledCalls-${AWS::StackName}'
+      AlarmDescription: 'Tier 1. Calls are being rejected at the platform level.'
+      Namespace: AWS/Connect
+      MetricName: ThrottledCalls
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref InstanceId
+        - Name: MetricGroup
+          Value: VoiceCalls
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ConnectAlertsTopic
+      OKActions:
+        - !Ref ConnectAlertsTopic
+
+  CallsBreachingConcurrencyQuotaAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'Connect-CallsBreachingConcurrencyQuota-${AWS::StackName}'
+      AlarmDescription: 'Tier 1. Concurrency quota exceeded - every count is a customer turned away.'
+      Namespace: AWS/Connect
+      MetricName: CallsBreachingConcurrencyQuota
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref InstanceId
+        - Name: MetricGroup
+          Value: VoiceCalls
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ConnectAlertsTopic
+      OKActions:
+        - !Ref ConnectAlertsTopic
+
+  HighConcurrencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'Connect-HighConcurrency-${AWS::StackName}'
+      AlarmDescription: 'Tier 1. Concurrent voice calls approaching the quota ceiling (metric is a 0-1 decimal).'
+      Namespace: AWS/Connect
+      MetricName: ConcurrentCallsPercentage
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref InstanceId
+        - Name: MetricGroup
+          Value: VoiceCalls
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref HighConcurrencyThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ConnectAlertsTopic
+      OKActions:
+        - !Ref ConnectAlertsTopic
+
+  # ---------------------------------------------------------------------------
+  # Tier 2 - Warning (notify operations)
+  # ---------------------------------------------------------------------------
+  RecordingUploadErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'Connect-RecordingUploadErrors-${AWS::StackName}'
+      AlarmDescription: 'Tier 2. Call recordings are failing to upload - compliance risk.'
+      Namespace: AWS/Connect
+      MetricName: CallRecordingUploadError
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref InstanceId
+        - Name: MetricGroup
+          Value: CallRecordings
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ConnectAlertsTopic
+      OKActions:
+        - !Ref ConnectAlertsTopic
+
+  # ---------------------------------------------------------------------------
+  # Composite - "contact center under stress"
+  # ---------------------------------------------------------------------------
+  ContactCenterUnderStressAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub 'Connect-ContactCenterUnderStress-${AWS::StackName}'
+      AlarmDescription: >-
+        Fires when high concurrency coincides with throttled calls - a compound
+        signal that the contact center is under stress.
+      AlarmRule: !Sub
+        - 'ALARM("${HighConc}") AND ALARM("${Throttled}")'
+        - HighConc: !Ref HighConcurrencyAlarm
+          Throttled: !Ref ThrottledCallsAlarm
+      AlarmActions:
+        - !Ref ConnectAlertsTopic
+      OKActions:
+        - !Ref ConnectAlertsTopic
+
+  # ---------------------------------------------------------------------------
+  # Operations dashboard
+  # ---------------------------------------------------------------------------
+  ConnectOperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'Connect-Observability-${AWS::StackName}'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+              "properties": { "markdown": "# Amazon Connect Operations Dashboard\nOrganized by operational concern. Companion to the Connect observability best practices blog." }
+            },
+            {
+              "type": "text", "x": 0, "y": 1, "width": 24, "height": 1,
+              "properties": { "markdown": "## Capacity & Quota" }
+            },
+            {
+              "type": "metric", "x": 0, "y": 2, "width": 12, "height": 6,
+              "properties": {
+                "title": "Concurrent Calls & Quota Utilization",
+                "region": "${AWS::Region}",
+                "stat": "Maximum", "period": 60, "view": "timeSeries",
+                "yAxis": { "right": { "min": 0, "max": 1 } },
+                "annotations": { "horizontal": [ { "label": "80% quota", "value": 0.8, "yAxis": "right" } ] },
+                "metrics": [
+                  [ "AWS/Connect", "ConcurrentCalls", "InstanceId", "${InstanceId}", "MetricGroup", "VoiceCalls" ],
+                  [ "AWS/Connect", "ConcurrentCallsPercentage", "InstanceId", "${InstanceId}", "MetricGroup", "VoiceCalls", { "yAxis": "right" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 2, "width": 12, "height": 6,
+              "properties": {
+                "title": "Throttling & Quota Breaches",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 60, "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/Connect", "ThrottledCalls", "InstanceId", "${InstanceId}", "MetricGroup", "VoiceCalls" ],
+                  [ "AWS/Connect", "CallsBreachingConcurrencyQuota", "InstanceId", "${InstanceId}", "MetricGroup", "VoiceCalls" ]
+                ]
+              }
+            },
+            {
+              "type": "text", "x": 0, "y": 8, "width": 24, "height": 1,
+              "properties": { "markdown": "## Contact Flow Health" }
+            },
+            {
+              "type": "metric", "x": 0, "y": 9, "width": 12, "height": 6,
+              "properties": {
+                "title": "Flow Errors by Flow",
+                "region": "${AWS::Region}",
+                "period": 60, "view": "timeSeries",
+                "metrics": [
+                  [ { "id": "errs", "label": "ContactFlowErrors", "expression": "SELECT SUM(ContactFlowErrors) FROM SCHEMA(\"AWS/Connect\", ContactFlowName, InstanceId, MetricGroup) WHERE InstanceId = '${InstanceId}' GROUP BY ContactFlowName" } ],
+                  [ { "id": "fatal", "label": "ContactFlowFatalErrors", "expression": "SELECT SUM(ContactFlowFatalErrors) FROM SCHEMA(\"AWS/Connect\", ContactFlowName, InstanceId, MetricGroup) WHERE InstanceId = '${InstanceId}' GROUP BY ContactFlowName" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 9, "width": 12, "height": 6,
+              "properties": {
+                "title": "Missed Calls",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300, "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/Connect", "MissedCalls", "InstanceId", "${InstanceId}", "MetricGroup", "VoiceCalls" ]
+                ]
+              }
+            },
+            {
+              "type": "text", "x": 0, "y": 15, "width": 24, "height": 1,
+              "properties": { "markdown": "## Voice Quality & Recordings" }
+            },
+            {
+              "type": "metric", "x": 0, "y": 16, "width": 12, "height": 6,
+              "properties": {
+                "title": "Agent WebRTC Packet Loss (Avg + Max)",
+                "region": "${AWS::Region}",
+                "period": 60, "view": "timeSeries",
+                "yAxis": { "left": { "min": 0, "max": 1 } },
+                "annotations": { "horizontal": [
+                  { "label": "Avg > 5%", "value": 0.05 },
+                  { "label": "Max > 10%", "value": 0.10 }
+                ] },
+                "metrics": [
+                  [ { "id": "plavg", "label": "Average", "expression": "SEARCH('Namespace=\"AWS/Connect\" MetricName=\"ToInstancePacketLossRate\" \"${InstanceId}\"', 'Average', 60)" } ],
+                  [ { "id": "plmax", "label": "Maximum", "expression": "SEARCH('Namespace=\"AWS/Connect\" MetricName=\"ToInstancePacketLossRate\" \"${InstanceId}\"', 'Maximum', 60)" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 16, "width": 12, "height": 6,
+              "properties": {
+                "title": "Call Recording Upload Errors",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300, "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/Connect", "CallRecordingUploadError", "InstanceId", "${InstanceId}", "MetricGroup", "CallRecordings" ]
+                ]
+              }
+            }
+          ]
+        }
+
+Outputs:
+  DashboardUrl:
+    Description: Direct link to the operations dashboard.
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/Connect-Observability-${AWS::StackName}'
+  AlertsTopicArn:
+    Description: SNS topic that all alarms notify.
+    Value: !Ref ConnectAlertsTopic

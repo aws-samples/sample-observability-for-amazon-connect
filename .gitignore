@@ -1,0 +1,22 @@
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# AWS CLI / CloudFormation local artifacts
+packaged*.yaml
+samconfig.toml
+.aws-sam/
+cdk.out/
+
+# Never commit credentials or local parameter files
+.env
+*.pem
+*-params.json
+parameters.local.json
+
+# Scan output
+results/
+*.log
